@@ -261,6 +261,26 @@ impl Queue {
             queue_empty,
         )
     }
+
+    /// Completes the user-visible work of a device the hal reported lost.
+    ///
+    /// In-flight submissions stay tracked so their resources outlive any
+    /// execution the hal has not confirmed finished. The device must already be
+    /// marked invalid.
+    pub(crate) fn complete_work_of_lost_device(
+        &self,
+        snatch_guard: &SnatchGuard,
+    ) -> (
+        SmallVec<[SubmittedWorkDoneClosure; 1]>,
+        Vec<super::BufferMapPendingClosure>,
+        Vec<BlasCompactReadyPendingClosure>,
+    ) {
+        let mut life_tracker = self.lock_life();
+        let submission_closures = life_tracker.take_pending_work_of_lost_device();
+        let mapping_closures = life_tracker.handle_mapping(snatch_guard);
+        let blas_closures = life_tracker.handle_compact_read_back();
+        (submission_closures, mapping_closures, blas_closures)
+    }
 }
 
 crate::impl_resource_type!(Queue);
@@ -1704,7 +1724,7 @@ impl Queue {
                         .ok()
                         .and_then(|data| mem::take(&mut data.trace_commands));
 
-                    let mut baked = match cmd_buf_data {
+                    let baked = match cmd_buf_data {
                         Ok(cmd_buf_data) => {
                             let res = validate_command_buffer(
                                 command_buffer,
@@ -1747,12 +1767,6 @@ impl Queue {
                         }
                     };
 
-                    if let Err(e) = baked
-                        .process_deferred_query_set_resolves(&self.device, &submission.snatch_guard)
-                    {
-                        break 'error Err(e.into());
-                    }
-
                     baked_command_buffers.push(baked);
                 }
 
@@ -1779,6 +1793,12 @@ impl Queue {
 
                 for mut baked in baked_command_buffers {
                     profiling::scope!("process baked commands");
+
+                    if let Err(e) = baked
+                        .process_deferred_query_set_resolves(&self.device, &submission.snatch_guard)
+                    {
+                        break 'error Err(e.into());
+                    }
 
                     // execute resource transitions
                     if let Err(e) = baked.encoder.open_pass(hal_label(
